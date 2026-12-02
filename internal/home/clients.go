@@ -1,299 +1,365 @@
 package home
 
 import (
-	"bytes"
+	"cmp"
+	"context"
 	"fmt"
-	"net"
-	"os/exec"
-	"runtime"
-	"sort"
-	"strings"
+	"log/slog"
+	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/AdguardTeam/AdGuardHome/internal/agh"
+	"github.com/AdguardTeam/AdGuardHome/internal/aghhttp"
 	"github.com/AdguardTeam/AdGuardHome/internal/aghnet"
-	"github.com/AdguardTeam/AdGuardHome/internal/dhcpd"
-	"github.com/AdguardTeam/AdGuardHome/internal/dnsforward"
+	"github.com/AdguardTeam/AdGuardHome/internal/arpdb"
+	"github.com/AdguardTeam/AdGuardHome/internal/client"
+	"github.com/AdguardTeam/AdGuardHome/internal/configmgr"
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
+	"github.com/AdguardTeam/AdGuardHome/internal/filtering/safesearch"
 	"github.com/AdguardTeam/AdGuardHome/internal/querylog"
-	"github.com/AdguardTeam/dnsproxy/proxy"
-	"github.com/AdguardTeam/dnsproxy/upstream"
+	"github.com/AdguardTeam/AdGuardHome/internal/schedule"
+	"github.com/AdguardTeam/AdGuardHome/internal/whois"
 	"github.com/AdguardTeam/golibs/errors"
-	"github.com/AdguardTeam/golibs/log"
-	"github.com/AdguardTeam/golibs/netutil"
-	"github.com/AdguardTeam/golibs/stringutil"
+	"github.com/AdguardTeam/golibs/logutil/slogutil"
+	"github.com/AdguardTeam/golibs/timeutil"
+	"github.com/c2h5oh/datasize"
 )
 
-const clientsUpdatePeriod = 10 * time.Minute
-
-var webHandlersRegistered = false
-
-// Client contains information about persistent clients.
-type Client struct {
-	// upstreamConfig is the custom upstream config for this client.  If
-	// it's nil, it has not been initialized yet.  If it's non-nil and
-	// empty, there are no valid upstreams.  If it's non-nil and non-empty,
-	// these upstream must be used.
-	upstreamConfig *proxy.UpstreamConfig
-
-	Name string
-
-	IDs             []string
-	Tags            []string
-	BlockedServices []string
-	Upstreams       []string
-
-	UseOwnSettings        bool
-	FilteringEnabled      bool
-	SafeSearchEnabled     bool
-	SafeBrowsingEnabled   bool
-	ParentalEnabled       bool
-	UseOwnBlockedServices bool
-}
-
-type clientSource uint
-
-// Client sources.  The order determines the priority.
-const (
-	ClientSourceWHOIS clientSource = iota
-	ClientSourceRDNS
-	ClientSourceARP
-	ClientSourceDHCP
-	ClientSourceHostsFile
-)
-
-// RuntimeClient information
-type RuntimeClient struct {
-	WHOISInfo *RuntimeClientWHOISInfo
-	Host      string
-	Source    clientSource
-}
-
-// RuntimeClientWHOISInfo is the filtered WHOIS data for a runtime client.
-type RuntimeClientWHOISInfo struct {
-	City    string `json:"city,omitempty"`
-	Country string `json:"country,omitempty"`
-	Orgname string `json:"orgname,omitempty"`
-}
-
+// clientsContainer is the storage of all runtime and persistent clients.
 type clientsContainer struct {
-	// TODO(a.garipov): Perhaps use a number of separate indices for
-	// different types (string, net.IP, and so on).
-	list    map[string]*Client // name -> client
-	idIndex map[string]*Client // ID -> client
+	// baseLogger is used to create loggers with custom prefixes for safe search
+	// filter.  It must not be nil.
+	baseLogger *slog.Logger
 
-	// ipToRC is the IP address to *RuntimeClient map.
-	ipToRC *netutil.IPMap
+	// logger is used for logging the operation of the client container.  It
+	// must not be nil.
+	logger *slog.Logger
 
+	// storage stores information about persistent clients.
+	storage *client.Storage
+
+	// clientChecker checks if a client is blocked by the current access
+	// settings.
+	clientChecker BlockedClientChecker
+
+	// confModifier is used to update the global configuration.  It must not be
+	// nil.
+	confModifier agh.ConfigModifier
+
+	// httpReg registers HTTP handlers.  It must not be nil.
+	httpReg aghhttp.Registrar
+
+	// lock protects all fields.
+	//
+	// TODO(a.garipov): Use a pointer and describe which fields are protected in
+	// more detail.  Use sync.RWMutex.
 	lock sync.Mutex
 
-	allTags *stringutil.Set
+	// safeSearchCacheSize is the size of the safe search cache to use for
+	// persistent clients.
+	safeSearchCacheSize uint
 
-	// dhcpServer is used for looking up clients IP addresses by MAC addresses
-	dhcpServer *dhcpd.Server
-
-	// dnsServer is used for checking clients IP status access list status
-	dnsServer *dnsforward.Server
-
-	etcHosts *aghnet.EtcHostsContainer // get entries from system hosts-files
-
-	testing bool // if TRUE, this object is used for internal tests
+	// safeSearchCacheTTL is the TTL of the safe search cache to use for
+	// persistent clients.
+	safeSearchCacheTTL time.Duration
 }
 
-// Init initializes clients container
-// dhcpServer: optional
-// Note: this function must be called only once
+// BlockedClientChecker checks if a client is blocked by the current access
+// settings.
+type BlockedClientChecker interface {
+	// TODO(s.chzhen):  Accept [client.FindParams].
+	IsBlockedClient(ip netip.Addr, clientID string) (blocked bool, rule string)
+}
+
+// Init initializes the clients container.  All arguments must not be nil.
+//
+// NOTE:  This function must be called only once.
+//
+// TODO(s.chzhen):  Use a configuration structure.
 func (clients *clientsContainer) Init(
-	objects []clientObject,
-	dhcpServer *dhcpd.Server,
-	etcHosts *aghnet.EtcHostsContainer,
-) {
-	if clients.list != nil {
-		log.Fatal("clients.list != nil")
+	ctx context.Context,
+	baseLogger *slog.Logger,
+	conf *configmgr.ClientsConfig,
+	dhcpServer client.DHCP,
+	etcHosts *aghnet.HostsContainer,
+	arpDB arpdb.Interface,
+	filteringConf *filtering.Config,
+	sigHdlr *signalHandler,
+	confModifier agh.ConfigModifier,
+	httpReg aghhttp.Registrar,
+) (err error) {
+	// TODO(s.chzhen):  Refactor it.
+	if clients.storage != nil {
+		return errors.Error("clients container already initialized")
 	}
-	clients.list = make(map[string]*Client)
-	clients.idIndex = make(map[string]*Client)
-	clients.ipToRC = netutil.NewIPMap(0)
 
-	clients.allTags = stringutil.NewSet(clientTags...)
+	clients.baseLogger = baseLogger
+	clients.logger = baseLogger.With(slogutil.KeyPrefix, "client_container")
+	clients.safeSearchCacheSize = filteringConf.SafeSearchCacheSize
+	clients.safeSearchCacheTTL = time.Minute * time.Duration(filteringConf.CacheTime)
+	clients.confModifier = confModifier
+	clients.httpReg = httpReg
 
-	clients.dhcpServer = dhcpServer
-	clients.etcHosts = etcHosts
-	clients.addFromConfig(objects)
-
-	if !clients.testing {
-		clients.updateFromDHCP(true)
-		if clients.dhcpServer != nil {
-			clients.dhcpServer.SetOnLeaseChanged(clients.onDHCPLeaseChanged)
-		}
-		if clients.etcHosts != nil {
-			clients.etcHosts.SetOnChanged(clients.onHostsChanged)
-		}
-	}
-}
-
-// Start - start the module
-func (clients *clientsContainer) Start() {
-	if !clients.testing {
-		if !webHandlersRegistered {
-			webHandlersRegistered = true
-			clients.registerWebHandlers()
-		}
-		go clients.periodicUpdate()
-	}
-}
-
-// Reload reloads runtime clients.
-func (clients *clientsContainer) Reload() {
-	clients.addFromSystemARP()
-}
-
-type clientObject struct {
-	Name string `yaml:"name"`
-
-	Tags            []string `yaml:"tags"`
-	IDs             []string `yaml:"ids"`
-	BlockedServices []string `yaml:"blocked_services"`
-	Upstreams       []string `yaml:"upstreams"`
-
-	UseGlobalSettings        bool `yaml:"use_global_settings"`
-	FilteringEnabled         bool `yaml:"filtering_enabled"`
-	ParentalEnabled          bool `yaml:"parental_enabled"`
-	SafeSearchEnabled        bool `yaml:"safesearch_enabled"`
-	SafeBrowsingEnabled      bool `yaml:"safebrowsing_enabled"`
-	UseGlobalBlockedServices bool `yaml:"use_global_blocked_services"`
-}
-
-func (clients *clientsContainer) tagKnown(tag string) (ok bool) {
-	return clients.allTags.Has(tag)
-}
-
-func (clients *clientsContainer) addFromConfig(objects []clientObject) {
-	for _, cy := range objects {
-		cli := &Client{
-			Name:                cy.Name,
-			IDs:                 cy.IDs,
-			UseOwnSettings:      !cy.UseGlobalSettings,
-			FilteringEnabled:    cy.FilteringEnabled,
-			ParentalEnabled:     cy.ParentalEnabled,
-			SafeSearchEnabled:   cy.SafeSearchEnabled,
-			SafeBrowsingEnabled: cy.SafeBrowsingEnabled,
-
-			UseOwnBlockedServices: !cy.UseGlobalBlockedServices,
-
-			Upstreams: cy.Upstreams,
+	confClients := make([]*client.Persistent, 0, len(conf.Persistent))
+	for i, o := range conf.Persistent {
+		if o == nil {
+			return fmt.Errorf("init persistent client at index %d: %w", i, errors.ErrNoValue)
 		}
 
-		for _, s := range cy.BlockedServices {
-			if !filtering.BlockedSvcKnown(s) {
-				log.Debug("clients: skipping unknown blocked-service %q", s)
-				continue
-			}
-			cli.BlockedServices = append(cli.BlockedServices, s)
-		}
-
-		for _, t := range cy.Tags {
-			if !clients.tagKnown(t) {
-				log.Debug("clients: skipping unknown tag %q", t)
-				continue
-			}
-			cli.Tags = append(cli.Tags, t)
-		}
-		sort.Strings(cli.Tags)
-
-		_, err := clients.Add(cli)
+		var p *client.Persistent
+		p, err = newPersistentClient(
+			ctx,
+			o,
+			baseLogger,
+			clients.safeSearchCacheSize,
+			clients.safeSearchCacheTTL,
+		)
 		if err != nil {
-			log.Tracef("clientAdd: %s", err)
-		}
-	}
-}
-
-// WriteDiskConfig - write configuration
-func (clients *clientsContainer) WriteDiskConfig(objects *[]clientObject) {
-	clients.lock.Lock()
-	for _, cli := range clients.list {
-		cy := clientObject{
-			Name:                     cli.Name,
-			UseGlobalSettings:        !cli.UseOwnSettings,
-			FilteringEnabled:         cli.FilteringEnabled,
-			ParentalEnabled:          cli.ParentalEnabled,
-			SafeSearchEnabled:        cli.SafeSearchEnabled,
-			SafeBrowsingEnabled:      cli.SafeBrowsingEnabled,
-			UseGlobalBlockedServices: !cli.UseOwnBlockedServices,
+			return fmt.Errorf("init persistent client at index %d: %w", i, err)
 		}
 
-		cy.Tags = stringutil.CloneSlice(cli.Tags)
-		cy.IDs = stringutil.CloneSlice(cli.IDs)
-		cy.BlockedServices = stringutil.CloneSlice(cli.BlockedServices)
-		cy.Upstreams = stringutil.CloneSlice(cli.Upstreams)
-
-		*objects = append(*objects, cy)
+		confClients = append(confClients, p)
 	}
-	clients.lock.Unlock()
-}
 
-func (clients *clientsContainer) periodicUpdate() {
-	for {
-		clients.Reload()
-		time.Sleep(clientsUpdatePeriod)
+	var hosts client.HostsContainer
+	if conf.Sources.HostsFile && etcHosts != nil {
+		// Prevent nil-pointer non-nil interface.
+		hosts = etcHosts
 	}
-}
 
-func (clients *clientsContainer) onDHCPLeaseChanged(flags int) {
-	switch flags {
-	case dhcpd.LeaseChangedAdded,
-		dhcpd.LeaseChangedAddedStatic,
-		dhcpd.LeaseChangedRemovedStatic:
-		clients.updateFromDHCP(true)
-	case dhcpd.LeaseChangedRemovedAll:
-		clients.updateFromDHCP(false)
+	clients.storage, err = client.NewStorage(ctx, &client.StorageConfig{
+		BaseLogger:             baseLogger,
+		Logger:                 baseLogger.With(slogutil.KeyPrefix, "client_storage"),
+		Clock:                  timeutil.SystemClock{},
+		InitialClients:         confClients,
+		DHCP:                   dhcpServer,
+		EtcHosts:               hosts,
+		ARPDB:                  arpDB,
+		ARPClientsUpdatePeriod: arpClientsUpdatePeriod,
+		RuntimeSourceDHCP:      config.Clients.Sources.DHCP,
+	})
+	if err != nil {
+		return fmt.Errorf("init client storage: %w", err)
 	}
+
+	sigHdlr.addClientStorage(clients.storage)
+
+	filteringConf.ApplyClientFiltering = clients.storage.ApplyClientFiltering
+
+	return nil
 }
 
-func (clients *clientsContainer) onHostsChanged() {
-	clients.addFromHostsFile()
+// webHandlersRegistered prevents a [clientsContainer] from registering its web
+// handlers more than once.
+//
+// TODO(a.garipov): Refactor HTTP handler registration logic.
+var webHandlersRegistered = false
+
+// Start starts the clients container.
+func (clients *clientsContainer) Start(ctx context.Context) (err error) {
+	if !webHandlersRegistered {
+		webHandlersRegistered = true
+		clients.registerWebHandlers()
+	}
+
+	return clients.storage.Start(ctx)
 }
 
-// Exists checks if client with this IP address already exists.
-func (clients *clientsContainer) Exists(ip net.IP, source clientSource) (ok bool) {
+// newPersistentClient returns an initialized persistent client if there are no
+// errors.  baseLogger must not be nil, conf must be valid.
+func newPersistentClient(
+	ctx context.Context,
+	conf *configmgr.Client,
+	baseLogger *slog.Logger,
+	safeSearchCacheSize uint,
+	safeSearchCacheTTL time.Duration,
+) (cli *client.Persistent, err error) {
+	ssConf := cmp.Or(conf.SafeSearchConf, &configmgr.SafeSearch{})
+	safeSearchConf := &filtering.SafeSearchConfig{
+		Enabled:    ssConf.Enabled,
+		Bing:       ssConf.Bing,
+		DuckDuckGo: ssConf.DuckDuckGo,
+		Ecosia:     ssConf.Ecosia,
+		Google:     ssConf.Google,
+		Pixabay:    ssConf.Pixabay,
+		Yandex:     ssConf.Yandex,
+		YouTube:    ssConf.YouTube,
+	}
+
+	cli = &client.Persistent{
+		SafeSearchConf:        safeSearchConf,
+		Name:                  conf.Name,
+		Upstreams:             conf.Upstreams,
+		UID:                   conf.UID,
+		UseOwnSettings:        !conf.UseGlobalSettings,
+		FilteringEnabled:      conf.FilteringEnabled,
+		ParentalEnabled:       conf.ParentalEnabled,
+		SafeBrowsingEnabled:   conf.SafeBrowsingEnabled,
+		UseOwnBlockedServices: !conf.UseGlobalBlockedServices,
+		IgnoreQueryLog:        conf.IgnoreQueryLog,
+		IgnoreStatistics:      conf.IgnoreStatistics,
+		UpstreamsCacheEnabled: conf.UpstreamsCacheEnabled,
+		UpstreamsCacheSize:    uint32(conf.UpstreamsCacheSize),
+	}
+
+	err = cli.SetIDs(conf.IDs)
+	if err != nil {
+		return nil, fmt.Errorf("parsing ids: %w", err)
+	}
+
+	if (cli.UID == client.UID{}) {
+		cli.UID = client.NewUID()
+	}
+
+	if safeSearchConf.Enabled {
+		ss, sErr := newSafeSearch(
+			ctx,
+			baseLogger,
+			cli.Name,
+			safeSearchConf,
+			safeSearchCacheSize,
+			safeSearchCacheTTL,
+		)
+		if sErr != nil {
+			return nil, fmt.Errorf("init safesearch %q: %w", cli.Name, sErr)
+		}
+
+		cli.SafeSearch = ss
+	}
+
+	bs, err := newBlockedServices(ctx, baseLogger, conf.BlockedServices)
+	if err != nil {
+		return nil, fmt.Errorf("init blocked services %q: %w", cli.Name, err)
+	}
+
+	cli.BlockedServices = bs
+
+	cli.Tags = slices.Clone(conf.Tags)
+
+	return cli, nil
+}
+
+// newSafeSearch returns an initialized safe search filter if there are no
+// errors.  baseLogger and conf must not be nil.
+func newSafeSearch(
+	ctx context.Context,
+	baseLogger *slog.Logger,
+	cliName string,
+	conf *filtering.SafeSearchConfig,
+	cacheSize uint,
+	cacheTTL time.Duration,
+) (ss *safesearch.Default, err error) {
+	logger := baseLogger.With(
+		slogutil.KeyPrefix, safesearch.LogPrefix,
+		safesearch.LogKeyClient, cliName,
+	)
+
+	return safesearch.NewDefault(ctx, &safesearch.DefaultConfig{
+		Logger:         logger,
+		ServicesConfig: conf,
+		ClientName:     cliName,
+		CacheSize:      cacheSize,
+		CacheTTL:       cacheTTL,
+	})
+}
+
+// newBlockedServices returns an initialized blocked services configuration if
+// there are no errors.  baseLogger must not be nil.
+func newBlockedServices(
+	ctx context.Context,
+	baseLogger *slog.Logger,
+	conf *configmgr.BlockedServices,
+) (bs *filtering.BlockedServices, err error) {
+	bs = &filtering.BlockedServices{}
+	if conf != nil {
+		bs.IDs = slices.Clone(conf.IDs)
+		bs.Schedule = conf.Schedule.Clone()
+	}
+
+	if bs.Schedule == nil {
+		bs.Schedule = schedule.EmptyWeekly()
+	}
+
+	bs.FilterUnknownIDs(ctx, baseLogger)
+	err = bs.Validate()
+	if err != nil {
+		// Don't wrap the error since it's informative enough as is.
+		return nil, err
+	}
+
+	return bs, nil
+}
+
+// WriteDiskConfig writes the clients configuration to the given c.  c must not
+// be nil.
+func (clients *clientsContainer) WriteDiskConfig(c *configmgr.ClientsConfig) {
 	clients.lock.Lock()
 	defer clients.lock.Unlock()
 
-	_, ok = clients.findLocked(ip.String())
-	if ok {
+	objs := make([]*configmgr.Client, 0, clients.storage.Size())
+	clients.storage.RangeByName(func(cli *client.Persistent) (cont bool) {
+		var bs *configmgr.BlockedServices
+		if cli.BlockedServices != nil {
+			bs = &configmgr.BlockedServices{
+				Schedule: cli.BlockedServices.Schedule.Clone(),
+				IDs:      slices.Clone(cli.BlockedServices.IDs),
+			}
+		}
+
+		objs = append(objs, &configmgr.Client{
+			BlockedServices: bs,
+			SafeSearchConf: &configmgr.SafeSearch{
+				Enabled:    cli.SafeSearchConf.Enabled,
+				Bing:       cli.SafeSearchConf.Bing,
+				DuckDuckGo: cli.SafeSearchConf.DuckDuckGo,
+				Ecosia:     cli.SafeSearchConf.Ecosia,
+				Google:     cli.SafeSearchConf.Google,
+				Pixabay:    cli.SafeSearchConf.Pixabay,
+				Yandex:     cli.SafeSearchConf.Yandex,
+				YouTube:    cli.SafeSearchConf.YouTube,
+			},
+
+			Name: cli.Name,
+
+			IDs:       cli.Identifiers(),
+			Tags:      slices.Clone(cli.Tags),
+			Upstreams: slices.Clone(cli.Upstreams),
+
+			UID: cli.UID,
+
+			UpstreamsCacheSize: datasize.ByteSize(cli.UpstreamsCacheSize),
+
+			FilteringEnabled:         cli.FilteringEnabled,
+			ParentalEnabled:          cli.ParentalEnabled,
+			SafeBrowsingEnabled:      cli.SafeBrowsingEnabled,
+			UseGlobalBlockedServices: !cli.UseOwnBlockedServices,
+			IgnoreQueryLog:           cli.IgnoreQueryLog,
+			IgnoreStatistics:         cli.IgnoreStatistics,
+			UpstreamsCacheEnabled:    cli.UpstreamsCacheEnabled,
+			UseGlobalSettings:        !cli.UseOwnSettings,
+		})
+
 		return true
-	}
+	})
 
-	rc, ok := clients.findRuntimeClientLocked(ip)
-	if !ok {
-		return false
-	}
-
-	// Return false if the new source has higher priority.
-	return source <= rc.Source
+	c.Persistent = objs
 }
 
-func toQueryLogWHOIS(wi *RuntimeClientWHOISInfo) (cw *querylog.ClientWHOIS) {
-	if wi == nil {
-		return &querylog.ClientWHOIS{}
-	}
+// arpClientsUpdatePeriod defines how often ARP clients are updated.
+const arpClientsUpdatePeriod = 10 * time.Minute
 
-	return &querylog.ClientWHOIS{
-		City:    wi.City,
-		Country: wi.Country,
-		Orgname: wi.Orgname,
-	}
-}
-
-// findMultiple is a wrapper around Find to make it a valid client finder for
-// the query log.  c is never nil; if no information about the client is found,
-// it returns an artificial client record by only setting the blocking-related
-// fields.  err is always nil.
+// findMultiple is a wrapper around [clientsContainer.find] to make it a valid
+// client finder for the query log.  c is never nil; if no information about the
+// client is found, it returns an artificial client record by only setting the
+// blocking-related fields.  err is always nil.
 func (clients *clientsContainer) findMultiple(ids []string) (c *querylog.Client, err error) {
 	var artClient *querylog.Client
 	var art bool
 	for _, id := range ids {
-		c, art = clients.clientOrArtificial(net.ParseIP(id), id)
+		ip, _ := netip.ParseAddr(id)
+		c, art = clients.clientOrArtificial(ip, id)
 		if art {
 			artClient = c
 
@@ -311,36 +377,31 @@ func (clients *clientsContainer) findMultiple(ids []string) (c *querylog.Client,
 // records about this client besides maybe whether or not it is blocked.  c is
 // never nil.
 func (clients *clientsContainer) clientOrArtificial(
-	ip net.IP,
+	ip netip.Addr,
 	id string,
 ) (c *querylog.Client, art bool) {
 	defer func() {
-		c.Disallowed, c.DisallowedRule = clients.dnsServer.IsBlockedClient(ip, id)
+		c.Disallowed, c.DisallowedRule = clients.clientChecker.IsBlockedClient(ip, id)
 		if c.WHOIS == nil {
-			c.WHOIS = &querylog.ClientWHOIS{}
+			c.WHOIS = &whois.Info{}
 		}
 	}()
 
-	client, ok := clients.Find(id)
+	cli, ok := clients.storage.FindLoose(ip, id)
 	if ok {
 		return &querylog.Client{
-			Name: client.Name,
+			Name:           cli.Name,
+			IgnoreQueryLog: cli.IgnoreQueryLog,
 		}, false
 	}
 
-	if ip == nil {
-		// Technically should never happen, but still.
-		return &querylog.Client{
-			Name: "",
-		}, true
-	}
+	rc := clients.storage.ClientRuntime(ip)
+	if rc != nil {
+		_, host := rc.Info()
 
-	var rc *RuntimeClient
-	rc, ok = clients.FindRuntimeClient(ip)
-	if ok {
 		return &querylog.Client{
-			Name:  rc.Host,
-			WHOIS: toQueryLogWHOIS(rc.WHOISInfo),
+			Name:  host,
+			WHOIS: rc.WHOIS(),
 		}, false
 	}
 
@@ -349,521 +410,51 @@ func (clients *clientsContainer) clientOrArtificial(
 	}, true
 }
 
-func (clients *clientsContainer) Find(id string) (c *Client, ok bool) {
+// shouldCountClient is a wrapper around [client.Storage.Find] to make it a
+// valid client information finder for the statistics.  If no information about
+// the client is found, it returns true.  Values of ids must be either a valid
+// ClientID or a valid IP address.
+//
+// TODO(s.chzhen):  Accept [client.FindParams].
+func (clients *clientsContainer) shouldCountClient(ids []string) (y bool) {
 	clients.lock.Lock()
 	defer clients.lock.Unlock()
 
-	c, ok = clients.findLocked(id)
-	if !ok {
-		return nil, false
-	}
+	params := &client.FindParams{}
+	for _, id := range ids {
+		err := params.Set(id)
+		if err != nil {
+			// Should not happen.
+			clients.logger.Warn("parsing find params", slogutil.KeyError, err)
 
-	c.IDs = stringutil.CloneSlice(c.IDs)
-	c.Tags = stringutil.CloneSlice(c.Tags)
-	c.BlockedServices = stringutil.CloneSlice(c.BlockedServices)
-	c.Upstreams = stringutil.CloneSlice(c.Upstreams)
-	return c, true
-}
-
-// findUpstreams returns upstreams configured for the client, identified either
-// by its IP address or its ClientID.  upsConf is nil if the client isn't found
-// or if the client has no custom upstreams.
-func (clients *clientsContainer) findUpstreams(
-	id string,
-) (upsConf *proxy.UpstreamConfig, err error) {
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	c, ok := clients.findLocked(id)
-	if !ok {
-		return nil, nil
-	}
-
-	upstreams := stringutil.FilterOut(c.Upstreams, dnsforward.IsCommentOrEmpty)
-	if len(upstreams) == 0 {
-		return nil, nil
-	}
-
-	if c.upstreamConfig != nil {
-		return c.upstreamConfig, nil
-	}
-
-	var conf *proxy.UpstreamConfig
-	conf, err = proxy.ParseUpstreamsConfig(
-		upstreams,
-		&upstream.Options{
-			Bootstrap: config.DNS.BootstrapDNS,
-			Timeout:   config.DNS.UpstreamTimeout.Duration,
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	c.upstreamConfig = conf
-
-	return conf, nil
-}
-
-// findLocked searches for a client by its ID.  For internal use only.
-func (clients *clientsContainer) findLocked(id string) (c *Client, ok bool) {
-	c, ok = clients.idIndex[id]
-	if ok {
-		return c, true
-	}
-
-	ip := net.ParseIP(id)
-	if ip == nil {
-		return nil, false
-	}
-
-	for _, c = range clients.list {
-		for _, id := range c.IDs {
-			_, ipnet, err := net.ParseCIDR(id)
-			if err != nil {
-				continue
-			}
-
-			if ipnet.Contains(ip) {
-				return c, true
-			}
+			continue
 		}
-	}
 
-	if clients.dhcpServer == nil {
-		return nil, false
-	}
-
-	macFound := clients.dhcpServer.FindMACbyIP(ip)
-	if macFound == nil {
-		return nil, false
-	}
-
-	for _, c = range clients.list {
-		for _, id := range c.IDs {
-			hwAddr, err := net.ParseMAC(id)
-			if err != nil {
-				continue
-			}
-
-			if bytes.Equal(hwAddr, macFound) {
-				return c, true
-			}
-		}
-	}
-
-	return nil, false
-}
-
-// findRuntimeClientLocked finds a runtime client by their IP address.  For
-// internal use only.
-func (clients *clientsContainer) findRuntimeClientLocked(ip net.IP) (rc *RuntimeClient, ok bool) {
-	var v interface{}
-	v, ok = clients.ipToRC.Get(ip)
-	if !ok {
-		return nil, false
-	}
-
-	rc, ok = v.(*RuntimeClient)
-	if !ok {
-		log.Error("clients: bad type %T in ipToRC for %s", v, ip)
-
-		return nil, false
-	}
-
-	return rc, true
-}
-
-// FindRuntimeClient finds a runtime client by their IP.
-func (clients *clientsContainer) FindRuntimeClient(ip net.IP) (rc *RuntimeClient, ok bool) {
-	if ip == nil {
-		return nil, false
-	}
-
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	return clients.findRuntimeClientLocked(ip)
-}
-
-// check validates the client.
-func (clients *clientsContainer) check(c *Client) (err error) {
-	switch {
-	case c == nil:
-		return errors.Error("client is nil")
-	case c.Name == "":
-		return errors.Error("invalid name")
-	case len(c.IDs) == 0:
-		return errors.Error("id required")
-	default:
-		// Go on.
-	}
-
-	for i, id := range c.IDs {
-		// Normalize structured data.
-		var ip net.IP
-		var ipnet *net.IPNet
-		var mac net.HardwareAddr
-		if ip = net.ParseIP(id); ip != nil {
-			c.IDs[i] = ip.String()
-		} else if ip, ipnet, err = net.ParseCIDR(id); err == nil {
-			ipnet.IP = ip
-			c.IDs[i] = ipnet.String()
-		} else if mac, err = net.ParseMAC(id); err == nil {
-			c.IDs[i] = mac.String()
-		} else if err = dnsforward.ValidateClientID(id); err == nil {
-			c.IDs[i] = id
-		} else {
-			return fmt.Errorf("invalid client id at index %d: %q", i, id)
-		}
-	}
-
-	for _, t := range c.Tags {
-		if !clients.tagKnown(t) {
-			return fmt.Errorf("invalid tag: %q", t)
-		}
-	}
-
-	sort.Strings(c.Tags)
-
-	err = dnsforward.ValidateUpstreams(c.Upstreams)
-	if err != nil {
-		return fmt.Errorf("invalid upstream servers: %w", err)
-	}
-
-	return nil
-}
-
-// Add adds a new client object.  ok is false if such client already exists or
-// if an error occurred.
-func (clients *clientsContainer) Add(c *Client) (ok bool, err error) {
-	err = clients.check(c)
-	if err != nil {
-		return false, err
-	}
-
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	// check Name index
-	_, ok = clients.list[c.Name]
-	if ok {
-		return false, nil
-	}
-
-	// check ID index
-	for _, id := range c.IDs {
-		var c2 *Client
-		c2, ok = clients.idIndex[id]
+		client, ok := clients.storage.Find(params)
 		if ok {
-			return false, fmt.Errorf("another client uses the same ID (%q): %q", id, c2.Name)
-		}
-	}
-
-	// update Name index
-	clients.list[c.Name] = c
-
-	// update ID index
-	for _, id := range c.IDs {
-		clients.idIndex[id] = c
-	}
-
-	log.Debug("clients: added %q: ID:%q [%d]", c.Name, c.IDs, len(clients.list))
-
-	return true, nil
-}
-
-// Del removes a client.  ok is false if there is no such client.
-func (clients *clientsContainer) Del(name string) (ok bool) {
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	var c *Client
-	c, ok = clients.list[name]
-	if !ok {
-		return false
-	}
-
-	// update Name index
-	delete(clients.list, name)
-
-	// update ID index
-	for _, id := range c.IDs {
-		delete(clients.idIndex, id)
-	}
-
-	return true
-}
-
-// equalStringSlices returns true if the slices are equal.
-func equalStringSlices(a, b []string) (ok bool) {
-	if len(a) != len(b) {
-		return false
-	}
-
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+			return !client.IgnoreStatistics
 		}
 	}
 
 	return true
 }
 
-// Update updates a client by its name.
-func (clients *clientsContainer) Update(name string, c *Client) (err error) {
-	err = clients.check(c)
-	if err != nil {
-		return err
-	}
+// type check
+var _ client.AddressUpdater = (*clientsContainer)(nil)
 
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	prev, ok := clients.list[name]
-	if !ok {
-		return errors.Error("client not found")
-	}
-
-	// First, check the name index.
-	if prev.Name != c.Name {
-		_, ok = clients.list[c.Name]
-		if ok {
-			return errors.Error("client already exists")
-		}
-	}
-
-	// Second, check the IP index.
-	if !equalStringSlices(prev.IDs, c.IDs) {
-		for _, id := range c.IDs {
-			c2, ok2 := clients.idIndex[id]
-			if ok2 && c2 != prev {
-				return fmt.Errorf("another client uses the same id (%q): %q", id, c2.Name)
-			}
-		}
-
-		// update ID index
-		for _, id := range prev.IDs {
-			delete(clients.idIndex, id)
-		}
-		for _, id := range c.IDs {
-			clients.idIndex[id] = prev
-		}
-	}
-
-	// update Name index
-	if prev.Name != c.Name {
-		delete(clients.list, prev.Name)
-		clients.list[c.Name] = prev
-	}
-
-	// update upstreams cache
-	c.upstreamConfig = nil
-
-	*prev = *c
-
-	return nil
+// UpdateAddress implements the [client.AddressUpdater] interface for
+// *clientsContainer
+func (clients *clientsContainer) UpdateAddress(
+	ctx context.Context,
+	ip netip.Addr,
+	host string,
+	info *whois.Info,
+) {
+	clients.storage.UpdateAddress(ctx, ip, host, info)
 }
 
-// SetWHOISInfo sets the WHOIS information for a client.
-func (clients *clientsContainer) SetWHOISInfo(ip net.IP, wi *RuntimeClientWHOISInfo) {
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	_, ok := clients.findLocked(ip.String())
-	if ok {
-		log.Debug("clients: client for %s is already created, ignore whois info", ip)
-		return
-	}
-
-	rc, ok := clients.findRuntimeClientLocked(ip)
-	if ok {
-		rc.WHOISInfo = wi
-		log.Debug("clients: set whois info for runtime client %s: %+v", rc.Host, wi)
-
-		return
-	}
-
-	// Create a RuntimeClient implicitly so that we don't do this check
-	// again.
-	rc = &RuntimeClient{
-		Source: ClientSourceWHOIS,
-	}
-
-	rc.WHOISInfo = wi
-
-	clients.ipToRC.Set(ip, rc)
-
-	log.Debug("clients: set whois info for runtime client with ip %s: %+v", ip, wi)
-}
-
-// AddHost adds a new IP-hostname pairing.  The priorities of the sources is
-// taken into account.  ok is true if the pairing was added.
-func (clients *clientsContainer) AddHost(ip net.IP, host string, src clientSource) (ok bool, err error) {
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	ok = clients.addHostLocked(ip, host, src)
-
-	return ok, nil
-}
-
-// addHostLocked adds a new IP-hostname pairing.  For internal use only.
-func (clients *clientsContainer) addHostLocked(ip net.IP, host string, src clientSource) (ok bool) {
-	var rc *RuntimeClient
-	rc, ok = clients.findRuntimeClientLocked(ip)
-	if ok {
-		if rc.Source > src {
-			return false
-		}
-
-		rc.Source = src
-	} else {
-		rc = &RuntimeClient{
-			Host:      host,
-			Source:    src,
-			WHOISInfo: &RuntimeClientWHOISInfo{},
-		}
-
-		clients.ipToRC.Set(ip, rc)
-	}
-
-	log.Debug("clients: added %s -> %q [%d]", ip, host, clients.ipToRC.Len())
-
-	return true
-}
-
-// rmHostsBySrc removes all entries that match the specified source.
-func (clients *clientsContainer) rmHostsBySrc(src clientSource) {
-	n := 0
-	clients.ipToRC.Range(func(ip net.IP, v interface{}) (cont bool) {
-		rc, ok := v.(*RuntimeClient)
-		if !ok {
-			log.Error("clients: bad type %T in ipToRC for %s", v, ip)
-
-			return true
-		}
-
-		if rc.Source == src {
-			clients.ipToRC.Del(ip)
-			n++
-		}
-
-		return true
-	})
-
-	log.Debug("clients: removed %d client aliases", n)
-}
-
-// addFromHostsFile fills the client-hostname pairing index from the system's
-// hosts files.
-func (clients *clientsContainer) addFromHostsFile() {
-	if clients.etcHosts == nil {
-		return
-	}
-
-	hosts := clients.etcHosts.List()
-
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	clients.rmHostsBySrc(ClientSourceHostsFile)
-
-	n := 0
-	hosts.Range(func(ip net.IP, v interface{}) (cont bool) {
-		names, ok := v.([]string)
-		if !ok {
-			log.Error("dns: bad type %T in ipToRC for %s", v, ip)
-		}
-
-		for _, name := range names {
-			ok = clients.addHostLocked(ip, name, ClientSourceHostsFile)
-			if ok {
-				n++
-			}
-		}
-
-		return true
-	})
-
-	log.Debug("clients: added %d client aliases from system hosts-file", n)
-}
-
-// addFromSystemARP adds the IP-hostname pairings from the output of the arp -a
-// command.
-func (clients *clientsContainer) addFromSystemARP() {
-	if runtime.GOOS == "windows" {
-		return
-	}
-
-	cmd := exec.Command("arp", "-a")
-	log.Tracef("executing %q %q", cmd.Path, cmd.Args)
-	data, err := cmd.Output()
-	if err != nil || cmd.ProcessState.ExitCode() != 0 {
-		log.Debug("command %q has failed: %q code:%d",
-			cmd.Path, err, cmd.ProcessState.ExitCode())
-		return
-	}
-
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	clients.rmHostsBySrc(ClientSourceARP)
-
-	n := 0
-	// TODO(a.garipov): Rewrite to use bufio.Scanner.
-	lines := strings.Split(string(data), "\n")
-	for _, ln := range lines {
-		lparen := strings.Index(ln, " (")
-		rparen := strings.Index(ln, ") ")
-		if lparen == -1 || rparen == -1 || lparen >= rparen {
-			continue
-		}
-
-		host := ln[:lparen]
-		ipStr := ln[lparen+2 : rparen]
-		ip := net.ParseIP(ipStr)
-		if netutil.ValidateDomainName(host) != nil || ip == nil {
-			continue
-		}
-
-		ok := clients.addHostLocked(ip, host, ClientSourceARP)
-		if ok {
-			n++
-		}
-	}
-
-	log.Debug("clients: added %d client aliases from 'arp -a' command output", n)
-}
-
-// updateFromDHCP adds the clients that have a non-empty hostname from the DHCP
-// server.
-func (clients *clientsContainer) updateFromDHCP(add bool) {
-	if clients.dhcpServer == nil {
-		return
-	}
-
-	clients.lock.Lock()
-	defer clients.lock.Unlock()
-
-	clients.rmHostsBySrc(ClientSourceDHCP)
-
-	if !add {
-		return
-	}
-
-	leases := clients.dhcpServer.Leases(dhcpd.LeasesAll)
-	n := 0
-	for _, l := range leases {
-		if l.Hostname == "" {
-			continue
-		}
-
-		ok := clients.addHostLocked(l.IP, l.Hostname, ClientSourceDHCP)
-		if ok {
-			n++
-		}
-	}
-
-	log.Debug("clients: added %d client aliases from dhcp", n)
+// close gracefully closes all the client-specific upstream configurations of
+// the persistent clients.
+func (clients *clientsContainer) close(ctx context.Context) (err error) {
+	return clients.storage.Shutdown(ctx)
 }

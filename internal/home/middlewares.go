@@ -3,32 +3,21 @@ package home
 import (
 	"io"
 	"net/http"
+	"strings"
 
-	"github.com/AdguardTeam/AdGuardHome/internal/aghio"
-
-	"github.com/AdguardTeam/golibs/log"
+	"github.com/AdguardTeam/golibs/httphdr"
+	"github.com/AdguardTeam/golibs/ioutil"
+	"github.com/c2h5oh/datasize"
 )
 
-// middlerware is a wrapper function signature.
-type middleware func(http.Handler) http.Handler
+const (
+	// defaultReqBodySzLim is the default maximum request body size.
+	defaultReqBodySzLim datasize.ByteSize = 64 * datasize.KB
 
-// withMiddlewares consequently wraps h with all the middlewares.
-func withMiddlewares(h http.Handler, middlewares ...middleware) (wrapped http.Handler) {
-	wrapped = h
-
-	for _, mw := range middlewares {
-		wrapped = mw(wrapped)
-	}
-
-	return wrapped
-}
-
-// defaultReqBodySzLim is the default maximum request body size.
-const defaultReqBodySzLim = 64 * 1024
-
-// largerReqBodySzLim is the maximum request body size for APIs expecting larger
-// requests.
-const largerReqBodySzLim = 4 * 1024 * 1024
+	// largerReqBodySzLim is the maximum request body size for APIs expecting
+	// larger requests.
+	largerReqBodySzLim datasize.ByteSize = 4 * datasize.MB
+)
 
 // expectsLargerRequests shows if this request should use a larger body size
 // limit.  These are exceptions for poorly designed current APIs as well as APIs
@@ -38,34 +27,28 @@ const largerReqBodySzLim = 4 * 1024 * 1024
 // See https://github.com/AdguardTeam/AdGuardHome/issues/2666 and
 // https://github.com/AdguardTeam/AdGuardHome/issues/2675.
 func expectsLargerRequests(r *http.Request) (ok bool) {
-	m := r.Method
-	if m != http.MethodPost {
+	if r.Method != http.MethodPost {
 		return false
 	}
 
-	p := r.URL.Path
-	return p == "/control/access/set" ||
-		p == "/control/filtering/set_rules"
+	switch r.URL.Path {
+	case "/control/access/set", "/control/filtering/set_rules":
+		return true
+	default:
+		return false
+	}
 }
 
 // limitRequestBody wraps underlying handler h, making it's request's body Read
 // method limited.
 func limitRequestBody(h http.Handler) (limited http.Handler) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var err error
-
-		var szLim int64 = defaultReqBodySzLim
+		szLim := defaultReqBodySzLim
 		if expectsLargerRequests(r) {
 			szLim = largerReqBodySzLim
 		}
 
-		var reader io.Reader
-		reader, err = aghio.LimitReader(r.Body, szLim)
-		if err != nil {
-			log.Error("limitRequestBody: %s", err)
-
-			return
-		}
+		reader := ioutil.LimitReader(r.Body, szLim.Bytes())
 
 		// HTTP handlers aren't supposed to call r.Body.Close(), so just
 		// replace the body in a clone.
@@ -76,17 +59,19 @@ func limitRequestBody(h http.Handler) (limited http.Handler) {
 	})
 }
 
-// wrapIndexBeta returns handler that deals with new client.
-func (web *Web) wrapIndexBeta(http.Handler) (wrapped http.Handler) {
+// noCacheHeaders is a middleware that sets the headers preventing caching of
+// the dynamic API responses.  h must not be nil.
+func noCacheHeaders(h http.Handler) (wrapped http.Handler) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h, pattern := Context.mux.Handler(r)
-		switch pattern {
-		case "/":
-			web.handlerBeta.ServeHTTP(w, r)
-		case "/install.html":
-			web.installerBeta.ServeHTTP(w, r)
-		default:
-			h.ServeHTTP(w, r)
+		p := r.URL.Path
+
+		if strings.HasPrefix(p, "/control/") || strings.HasPrefix(p, "/apple/") {
+			hdr := w.Header()
+			hdr.Set(httphdr.CacheControl, "no-store, no-cache, must-revalidate, proxy-revalidate")
+			hdr.Set(httphdr.Pragma, "no-cache")
+			hdr.Set(httphdr.Expires, "0")
 		}
+
+		h.ServeHTTP(w, r)
 	})
 }

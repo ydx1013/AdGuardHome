@@ -1,124 +1,240 @@
 package querylog
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/AdguardTeam/golibs/jsonutil"
-	"github.com/AdguardTeam/golibs/log"
-	"github.com/AdguardTeam/golibs/stringutil"
+	"github.com/AdguardTeam/AdGuardHome/internal/aghalg"
+	"github.com/AdguardTeam/AdGuardHome/internal/aghhttp"
+	"github.com/AdguardTeam/AdGuardHome/internal/aghnet"
+	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
+	"github.com/AdguardTeam/golibs/errors"
+	"github.com/AdguardTeam/golibs/logutil/slogutil"
 	"golang.org/x/net/idna"
 )
 
-type qlogConfig struct {
-	Enabled bool `json:"enabled"`
-	// Use float64 here to support fractional numbers and not mess the API
-	// users by changing the units.
-	Interval          float64 `json:"interval"`
-	AnonymizeClientIP bool    `json:"anonymize_client_ip"`
+// getConfigResp is the JSON structure for the querylog configuration.
+type getConfigResp struct {
+	// Ignored is the list of host names, which should not be written to log.
+	Ignored []string `json:"ignored"`
+
+	// Interval is the querylog rotation interval in milliseconds.
+	Interval float64 `json:"interval"`
+
+	// Enabled shows if the querylog is enabled.  It is an aghalg.NullBool to
+	// be able to tell when it's set without using pointers.
+	Enabled aghalg.NullBool `json:"enabled"`
+
+	IgnoredEnabled aghalg.NullBool `json:"ignored_enabled"`
+
+	// AnonymizeClientIP shows if the clients' IP addresses must be anonymized.
+	// It is an aghalg.NullBool to be able to tell when it's set without using
+	// pointers.
+	//
+	// TODO(a.garipov): Consider using separate setting for statistics.
+	AnonymizeClientIP aghalg.NullBool `json:"anonymize_client_ip"`
 }
 
 // Register web handlers
 func (l *queryLog) initWeb() {
-	l.conf.HTTPRegister(http.MethodGet, "/control/querylog", l.handleQueryLog)
-	l.conf.HTTPRegister(http.MethodGet, "/control/querylog_info", l.handleQueryLogInfo)
-	l.conf.HTTPRegister(http.MethodPost, "/control/querylog_clear", l.handleQueryLogClear)
-	l.conf.HTTPRegister(http.MethodPost, "/control/querylog_config", l.handleQueryLogConfig)
+	l.conf.HTTPReg.Register(http.MethodGet, "/control/querylog", l.handleQueryLog)
+	l.conf.HTTPReg.Register(http.MethodPost, "/control/querylog_clear", l.handleQueryLogClear)
+	l.conf.HTTPReg.Register(http.MethodGet, "/control/querylog/config", l.handleGetQueryLogConfig)
+	l.conf.HTTPReg.Register(
+		http.MethodPut,
+		"/control/querylog/config/update",
+		l.handlePutQueryLogConfig,
+	)
 }
 
-func httpError(r *http.Request, w http.ResponseWriter, code int, format string, args ...interface{}) {
-	text := fmt.Sprintf(format, args...)
-
-	log.Info("QueryLog: %s %s: %s", r.Method, r.URL, text)
-
-	http.Error(w, text, code)
-}
-
+// handleQueryLog is the handler for the GET /control/querylog HTTP API.
 func (l *queryLog) handleQueryLog(w http.ResponseWriter, r *http.Request) {
-	params, err := l.parseSearchParams(r)
+	ctx := r.Context()
+	params, err := l.parseSearchParams(ctx, r)
 	if err != nil {
-		httpError(r, w, http.StatusBadRequest, "failed to parse params: %s", err)
+		aghhttp.ErrorAndLog(ctx, l.logger, r, w, http.StatusBadRequest, "parsing params: %s", err)
+
 		return
 	}
 
-	// search for the log entries
-	entries, oldest := l.search(params)
+	var entries []*logEntry
+	var oldest time.Time
+	func() {
+		l.confMu.RLock()
+		defer l.confMu.RUnlock()
 
-	// convert log entries to JSON
-	data := l.entriesToJSON(entries, oldest)
+		entries, oldest = l.search(ctx, params)
+	}()
 
-	jsonVal, err := json.Marshal(data)
-	if err != nil {
-		httpError(r, w, http.StatusInternalServerError, "Couldn't marshal data into json: %s", err)
-		return
-	}
+	resp := l.entriesToJSON(ctx, entries, oldest, l.anonymizer.Load())
 
-	w.Header().Set("Content-Type", "application/json")
-	_, err = w.Write(jsonVal)
-	if err != nil {
-		httpError(r, w, http.StatusInternalServerError, "Unable to write response json: %s", err)
+	aghhttp.WriteJSONResponseOK(ctx, l.logger, w, r, resp)
+}
+
+// handleQueryLogClear is the handler for the POST /control/querylog/clear HTTP
+// API.
+func (l *queryLog) handleQueryLogClear(_ http.ResponseWriter, r *http.Request) {
+	l.clear(r.Context())
+}
+
+// handleGetQueryLogConfig is the handler for the GET /control/querylog/config
+// HTTP API.
+func (l *queryLog) handleGetQueryLogConfig(w http.ResponseWriter, r *http.Request) {
+	var resp *getConfigResp
+	func() {
+		l.confMu.RLock()
+		defer l.confMu.RUnlock()
+
+		resp = &getConfigResp{
+			Interval:          float64(l.conf.RotationIvl.Milliseconds()),
+			Enabled:           aghalg.BoolToNullBool(l.conf.Enabled),
+			AnonymizeClientIP: aghalg.BoolToNullBool(l.conf.AnonymizeClientIP),
+			Ignored:           l.conf.Ignored.Values(),
+			IgnoredEnabled:    aghalg.BoolToNullBool(l.conf.Ignored.IsEnabled()),
+		}
+	}()
+
+	aghhttp.WriteJSONResponseOK(r.Context(), l.logger, w, r, resp)
+}
+
+// AnonymizeIP masks ip to anonymize the client if the ip is a valid one.
+func AnonymizeIP(ip net.IP) {
+	// zeroes is a slice of zero bytes from which the IP address tail is copied.
+	// Using constant string as source of copying is more efficient than byte
+	// slice, see https://github.com/golang/go/issues/49997.
+	const zeroes = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+	if ip4 := ip.To4(); ip4 != nil {
+		copy(ip4[net.IPv4len-2:net.IPv4len], zeroes)
+	} else if len(ip) == net.IPv6len {
+		copy(ip[net.IPv6len-10:net.IPv6len], zeroes)
 	}
 }
 
-func (l *queryLog) handleQueryLogClear(_ http.ResponseWriter, _ *http.Request) {
-	l.clear()
+// handlePutQueryLogConfig is the handler for the PUT
+// /control/querylog/config/update HTTP API.
+func (l *queryLog) handlePutQueryLogConfig(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	newConf, err := readConfigResp(r)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, ErrNullConfEnabled) || errors.Is(err, ErrNullAnonymizeIP) {
+			code = http.StatusUnprocessableEntity
+		}
+
+		aghhttp.ErrorAndLog(ctx, l.logger, r, w, code, "%s", err)
+
+		return
+	}
+
+	var ignoredEnabled bool
+	if newConf.IgnoredEnabled == aghalg.NBNull {
+		ignoredEnabled = len(newConf.Ignored) > 0
+	} else {
+		ignoredEnabled = newConf.IgnoredEnabled == aghalg.NBTrue
+	}
+
+	engine, err := aghnet.NewIgnoreEngine(newConf.Ignored, ignoredEnabled)
+	if err != nil {
+		aghhttp.ErrorAndLog(
+			ctx,
+			l.logger,
+			r,
+			w,
+			http.StatusUnprocessableEntity,
+			"ignored: %s",
+			err,
+		)
+
+		return
+	}
+
+	ivl := time.Duration(newConf.Interval) * time.Millisecond
+	err = validateIvl(ivl)
+	if err != nil {
+		aghhttp.ErrorAndLog(
+			ctx,
+			l.logger,
+			r,
+			w,
+			http.StatusUnprocessableEntity,
+			"unsupported interval: %s",
+			err,
+		)
+
+		return
+	}
+
+	l.applyQueryLogConfig(ctx, engine, ivl, newConf)
 }
 
-// Get configuration
-func (l *queryLog) handleQueryLogInfo(w http.ResponseWriter, r *http.Request) {
-	resp := qlogConfig{}
-	resp.Enabled = l.conf.Enabled
-	resp.Interval = l.conf.RotationIvl.Hours() / 24
-	resp.AnonymizeClientIP = l.conf.AnonymizeClientIP
+const (
+	// ErrNullConfEnabled is returned when [getConfigResp.Enabled] is not set.
+	ErrNullConfEnabled errors.Error = "enabled is null"
 
-	jsonVal, err := json.Marshal(resp)
+	// ErrNullAnonymizeIP is returned when [getConfigResp.AnonymizeClientIP] is
+	// not set.
+	ErrNullAnonymizeIP errors.Error = "anonymize_client_ip is null"
+)
+
+// readConfigResp decodes and minimally validates the request body.  r must not
+// be nil.
+func readConfigResp(r *http.Request) (conf *getConfigResp, err error) {
+	conf = &getConfigResp{}
+	err = json.NewDecoder(r.Body).Decode(conf)
 	if err != nil {
-		httpError(r, w, http.StatusInternalServerError, "json encode: %s", err)
-		return
+		// Don't wrap the error, because it's informative enough as is.
+		return nil, err
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_, err = w.Write(jsonVal)
-	if err != nil {
-		httpError(r, w, http.StatusInternalServerError, "http write: %s", err)
+
+	if conf.Enabled == aghalg.NBNull {
+		return nil, ErrNullConfEnabled
 	}
+
+	if conf.AnonymizeClientIP == aghalg.NBNull {
+		return nil, ErrNullAnonymizeIP
+	}
+
+	return conf, nil
 }
 
-// Set configuration
-func (l *queryLog) handleQueryLogConfig(w http.ResponseWriter, r *http.Request) {
-	d := qlogConfig{}
-	req, err := jsonutil.DecodeObject(&d, r.Body)
-	if err != nil {
-		httpError(r, w, http.StatusBadRequest, "%s", err)
-		return
-	}
+// applyQueryLogConfig applies the validated config to queryLog.  engine must
+// not be nil.  ivl must pass [validateIvl], and newConf must be produced by
+// [readConfigResp].
+func (l *queryLog) applyQueryLogConfig(
+	ctx context.Context,
+	engine *aghnet.IgnoreEngine,
+	ivl time.Duration,
+	newConf *getConfigResp,
+) {
+	defer l.conf.ConfigModifier.Apply(ctx)
 
-	ivl := time.Duration(24*d.Interval) * time.Hour
-	if req.Exists("interval") && !checkInterval(ivl) {
-		httpError(r, w, http.StatusBadRequest, "Unsupported interval")
-		return
-	}
+	l.confMu.Lock()
+	defer l.confMu.Unlock()
 
-	l.lock.Lock()
-	// copy data, modify it, then activate.  Other threads (readers) don't need to use this lock.
 	conf := *l.conf
-	if req.Exists("enabled") {
-		conf.Enabled = d.Enabled
-	}
-	if req.Exists("interval") {
-		conf.RotationIvl = ivl
-	}
-	if req.Exists("anonymize_client_ip") {
-		conf.AnonymizeClientIP = d.AnonymizeClientIP
-	}
-	l.conf = &conf
-	l.lock.Unlock()
 
-	l.conf.ConfigModified()
+	conf.Ignored = engine
+	conf.RotationIvl = ivl
+	conf.Enabled = newConf.Enabled == aghalg.NBTrue
+	conf.AnonymizeClientIP = newConf.AnonymizeClientIP == aghalg.NBTrue
+
+	if conf.AnonymizeClientIP {
+		l.anonymizer.Store(AnonymizeIP)
+	} else {
+		l.anonymizer.Store(nil)
+	}
+
+	l.conf = &conf
 }
 
 // "value" -> value, return TRUE
@@ -132,11 +248,12 @@ func getDoubleQuotesEnclosedValue(s *string) bool {
 }
 
 // parseSearchCriterion parses a search criterion from the query parameter.
-func (l *queryLog) parseSearchCriterion(q url.Values, name string, ct criterionType) (
-	ok bool,
-	sc searchCriterion,
-	err error,
-) {
+func (l *queryLog) parseSearchCriterion(
+	ctx context.Context,
+	q url.Values,
+	name string,
+	ct criterionType,
+) (ok bool, sc searchCriterion, err error) {
 	val := q.Get(name)
 	if val == "" {
 		return false, sc, nil
@@ -145,6 +262,7 @@ func (l *queryLog) parseSearchCriterion(q url.Values, name string, ct criterionT
 	strict := getDoubleQuotesEnclosedValue(&val)
 
 	var asciiVal string
+	var values []string
 	switch ct {
 	case ctTerm:
 		// Decode lowercased value from punycode to make EqualFold and
@@ -153,25 +271,33 @@ func (l *queryLog) parseSearchCriterion(q url.Values, name string, ct criterionT
 		// TODO(e.burkov):  Make it work with parts of IDNAs somehow.
 		loweredVal := strings.ToLower(val)
 		if asciiVal, err = idna.ToASCII(loweredVal); err != nil {
-			log.Debug("can't convert %q to ascii: %s", val, err)
+			l.logger.DebugContext(ctx, "converting  to ascii", "value", val, slogutil.KeyError, err)
 		} else if asciiVal == loweredVal {
 			// Purge asciiVal to prevent checking the same value
 			// twice.
 			asciiVal = ""
 		}
 	case ctFilteringStatus:
-		if !stringutil.InSlice(filteringStatusValues, val) {
+		// TODO(a.garipov):  Remove once the old frontend is completely gone.
+		if !filteringStatusValues.Has(val) {
 			return false, sc, fmt.Errorf("invalid value %s", val)
+		}
+	case ctReason:
+		values, err = parseReason(q, name)
+		if err != nil {
+			// Don't wrap the error, because it's informative enough as is.
+			return false, sc, err
 		}
 	default:
 		return false, sc, fmt.Errorf(
 			"invalid criterion type %v: should be one of %v",
 			ct,
-			[]criterionType{ctTerm, ctFilteringStatus},
+			[]criterionType{ctTerm, ctReason},
 		)
 	}
 
 	sc = searchCriterion{
+		values:        values,
 		criterionType: ct,
 		value:         val,
 		asciiVal:      asciiVal,
@@ -181,33 +307,130 @@ func (l *queryLog) parseSearchCriterion(q url.Values, name string, ct criterionT
 	return true, sc, nil
 }
 
-// parseSearchParams - parses "searchParams" from the HTTP request's query string
-func (l *queryLog) parseSearchParams(r *http.Request) (p *searchParams, err error) {
+// parseReason parses reason search criterion from URL parameters.
+func parseReason(q url.Values, name string) (values []string, err error) {
+	var errs []error
+	for _, val := range q[name] {
+		_, ok := filtering.ReasonByName[val]
+		if !ok {
+			errs = append(errs, fmt.Errorf("reason: %w: %q", errors.ErrBadEnumValue, val))
+
+			continue
+		}
+
+		values = append(values, val)
+	}
+
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+
+	return values, nil
+}
+
+// parseSearchParams parses search parameters from the HTTP request's query
+// string.  r must not be nil.
+func (l *queryLog) parseSearchParams(
+	ctx context.Context,
+	r *http.Request,
+) (p *searchParams, err error) {
 	p = newSearchParams()
 
 	q := r.URL.Query()
+
 	olderThan := q.Get("older_than")
-	if len(olderThan) != 0 {
+	if olderThan != "" {
 		p.olderThan, err = time.Parse(time.RFC3339Nano, olderThan)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	var limit64 int64
-	if limit64, err = strconv.ParseInt(q.Get("limit"), 10, 64); err == nil {
-		p.limit = int(limit64)
+	limit, limitValid := l.parseIntQueryParameter(ctx, q, "limit", p.limit)
+	offset, offsetValid := l.parseIntQueryParameter(ctx, q, "offset", p.offset)
+	if offset > math.MaxInt32-limit {
+		l.logger.ErrorContext(ctx, "limit and offset sum overflows integer")
+
+		offset = p.offset
+		limit = p.limit
+
+		offsetValid = false
+		limitValid = false
 	}
 
-	var offset64 int64
-	if offset64, err = strconv.ParseInt(q.Get("offset"), 10, 64); err == nil {
-		p.offset = int(offset64)
-
-		// If we don't use "olderThan" and use offset/limit instead, we should change the default behavior
-		// and scan all log records until we found enough log entries
+	if offsetValid || limitValid {
+		// If we don't use "olderThan" and use offset/limit instead, we should
+		// change the default behavior and scan all log records until we found
+		// enough log entries
 		p.maxFileScanEntries = 0
 	}
 
+	p.limit = limit
+	p.offset = offset
+
+	err = l.parseSearchCriterions(ctx, q, p)
+	if err != nil {
+		// Don't wrap the error, because it's informative enough as is.
+		return nil, err
+	}
+
+	return p, nil
+}
+
+// parseIntQueryParameter parses the given parameter, ensures that its value is
+// not negative and is less than or equal to [math.MaxInt32].  It returns the
+// defaultValue and false if the parameter is invalid or not present.  It
+// returns the parsed value and true otherwise.
+func (l *queryLog) parseIntQueryParameter(
+	ctx context.Context,
+	values url.Values,
+	name string,
+	defaultValue int,
+) (res int, valid bool) {
+	if !values.Has(name) {
+		return defaultValue, false
+	}
+
+	paramStr := values.Get(name)
+	if paramStr == "" {
+		l.logger.ErrorContext(ctx, "empty query parameter value", "parameter", name)
+
+		return defaultValue, false
+	}
+
+	res64, err := strconv.ParseUint(paramStr, 10, 64)
+	if err != nil {
+		l.logger.ErrorContext(
+			ctx,
+			"parsing query parameter",
+			"parameter", name,
+			slogutil.KeyError, err,
+		)
+
+		return defaultValue, false
+	}
+
+	if res64 > math.MaxInt32 {
+		l.logger.ErrorContext(
+			ctx,
+			"parameter value is bigger than maximum integer",
+			"parameter", name,
+			"value", res64,
+		)
+
+		return defaultValue, false
+	}
+
+	return int(res64), true
+}
+
+// parseSearchCriterions parses search criterions from the URL query parameter
+// values.  p must not be nil.
+func (l *queryLog) parseSearchCriterions(
+	ctx context.Context,
+	q url.Values,
+	p *searchParams,
+) (err error) {
 	for _, v := range []struct {
 		urlField string
 		ct       criterionType
@@ -215,14 +438,19 @@ func (l *queryLog) parseSearchParams(r *http.Request) (p *searchParams, err erro
 		urlField: "search",
 		ct:       ctTerm,
 	}, {
+		urlField: "reason",
+		ct:       ctReason,
+	}, {
+		// TODO(a.garipov):  Remove once the old frontend is completely gone.
 		urlField: "response_status",
 		ct:       ctFilteringStatus,
 	}} {
 		var ok bool
 		var c searchCriterion
-		ok, c, err = l.parseSearchCriterion(q, v.urlField, v.ct)
+		ok, c, err = l.parseSearchCriterion(ctx, q, v.urlField, v.ct)
 		if err != nil {
-			return nil, err
+			// Don't wrap the error, because it's informative enough as is.
+			return err
 		}
 
 		if ok {
@@ -230,5 +458,5 @@ func (l *queryLog) parseSearchParams(r *http.Request) (p *searchParams, err erro
 		}
 	}
 
-	return p, nil
+	return nil
 }
